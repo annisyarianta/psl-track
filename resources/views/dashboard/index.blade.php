@@ -570,7 +570,7 @@
 
         .psl-dash-person-tile {
             padding: 14px 16px;
-            border: 1.5px solid transparent;
+            border: 2px solid transparent;
             border-radius: 16px;
         }
 

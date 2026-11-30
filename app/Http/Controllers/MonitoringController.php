@@ -9,6 +9,7 @@ use App\Models\Periode;
 use App\Models\Tahun;
 use App\Models\User;
 use App\Models\Unit;
+use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
@@ -17,26 +18,16 @@ use Illuminate\Support\Facades\Storage;
 
 class MonitoringController extends Controller
 {
-    /*
-     * Relasi dari IndikatorSubKegiatan untuk membatasi data sesuai peran.
-     * picStaff sudah ada di modul pic staff; picUnit adalah dugaan, ubah di sini jika namanya berbeda.
-     */
     private const RELASI_KE_PIC_STAFF = 'subKegiatan.indikatorKegiatan.picStaff';
     private const RELASI_KE_PIC_UNIT = 'subKegiatan.indikatorKegiatan.kegiatan.indikatorProgram.picUnit';
-
     private const DAFTAR_STATUS = ['notstarted', 'onprogress', 'done'];
-
-    // Nilai id_periode di URL untuk menampilkan monitoring semua periode pada tahun terpilih.
     private const NILAI_SEMUA_PERIODE = 'semua';
-
-    // Urutan jenis periode: bulanan, triwulan, semester, tahunan.
     private const URUTAN_JENIS_PERIODE_SQL = "FIELD(periode.jenis_periode, 'bulanan', 'triwulan', 'semester', 'tahunan')";
 
     public function index(Request $request)
     {
         $pengguna = $request->user();
 
-        // Dropdown tahun hanya menampilkan tahun ini dan tahun yang sudah lewat.
         $daftarTahun = Tahun::where('tahun', '<=', now()->year)
             ->orderByDesc('tahun')
             ->get();
@@ -47,16 +38,13 @@ class MonitoringController extends Controller
 
         abort_if(! $tahunDipilih, 404, 'Data tahun belum tersedia.');
 
-        // Urutan: bulanan, triwulan, semester, tahunan; di dalam jenis diurutkan menurut urutan_periode.
         $daftarPeriode = Periode::where('id_tahun', $tahunDipilih->id_tahun)
             ->orderByRaw(self::URUTAN_JENIS_PERIODE_SQL)
             ->orderBy('urutan_periode')
             ->get();
 
-        // Dipakai untuk dropdown berkelompok (optgroup) di view.
         $daftarPeriodePerJenis = $daftarPeriode->groupBy('jenis_periode');
 
-        // Jika "Semua periode" dipilih, $periodeDipilih bernilai null dan data semua periode pada tahun itu ditampilkan.
         $semuaPeriode = $request->input('id_periode') === self::NILAI_SEMUA_PERIODE;
 
         $periodeDipilih = $semuaPeriode
@@ -93,8 +81,6 @@ class MonitoringController extends Controller
             $queryMonitoring->where('monitoring.status', $statusDipilih);
         }
 
-        // Join ke tabel periode hanya untuk mengurutkan: periode lebih awal tampil lebih dulu
-        // (Januari ... Desember, Triwulan 1 ... 4, Semester 1 ... 2, Tahunan).
         $daftarMonitoring = $queryMonitoring
             ->join('periode', 'periode.id_periode', '=', 'monitoring.id_periode')
             ->select('monitoring.*')
@@ -130,6 +116,7 @@ class MonitoringController extends Controller
 
         $monitoring->load([
             'files',
+            'lastUpdatedBy',
             'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan.indikatorProgram.program',
         ]);
 
@@ -149,6 +136,11 @@ class MonitoringController extends Controller
             'capaian' => $monitoring->capaian,
             'identifikasi' => $monitoring->identifikasi,
             'keterangan' => $monitoring->keterangan,
+            'terakhir_diubah' => filled($monitoring->capaian) && $monitoring->last_updated_at
+                ? 'Terakhir diubah '
+                . Carbon::parse($monitoring->last_updated_at)->locale('id')->translatedFormat('d M Y')
+                . ' oleh ' . ($monitoring->lastUpdatedBy->nama ?? '-')
+                : '',
             'daftar_file' => $monitoring->files->map(fn(FilePelaporan $filePelaporan) => [
                 'nama_file' => $filePelaporan->nama_file,
                 'url_file' => asset('storage/' . $filePelaporan->path_file),
@@ -215,13 +207,6 @@ class MonitoringController extends Controller
             ->with('success', 'Monitoring berhasil disimpan.');
     }
 
-    /**
-     * Menentukan periode yang tampil di halaman monitoring (selain pilihan "Semua periode").
-     *
-     * 1. Jika ada id_periode di URL, pakai periode dengan jenis dan urutan yang sama pada tahun yang dipilih
-     *    (agar saat tahun diganti, periode yang sama ikut terpilih, misalnya Triwulan 2 tetap Triwulan 2).
-     * 2. Jika tidak ada: tahun berjalan memakai triwulan saat ini, tahun lain memakai triwulan terakhir.
-     */
     private function tentukanPeriodeDipilih(Request $request, Tahun $tahunDipilih, Collection $daftarPeriode): ?Periode
     {
         $periodeDariRequest = $request->filled('id_periode')
@@ -230,7 +215,7 @@ class MonitoringController extends Controller
 
         if ($periodeDariRequest) {
             $periodeSetara = $daftarPeriode->first(
-                fn (Periode $periode) => $periode->jenis_periode === $periodeDariRequest->jenis_periode
+                fn(Periode $periode) => $periode->jenis_periode === $periodeDariRequest->jenis_periode
                     && $periode->urutan_periode === $periodeDariRequest->urutan_periode
             );
 
@@ -242,8 +227,8 @@ class MonitoringController extends Controller
         $daftarPeriodeTriwulan = $daftarPeriode->where('jenis_periode', 'triwulan');
 
         return ($tahunDipilih->tahun == now()->year
-                ? $daftarPeriodeTriwulan->firstWhere('urutan_periode', now()->quarter)
-                : $daftarPeriodeTriwulan->last())
+            ? $daftarPeriodeTriwulan->firstWhere('urutan_periode', now()->quarter)
+            : $daftarPeriodeTriwulan->last())
             ?? $daftarPeriode->first();
     }
 

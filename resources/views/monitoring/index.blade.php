@@ -241,13 +241,7 @@
                                 </div>
                             </div>
                             <div class="modal-footer d-flex justify-content-between align-items-center">
-                                <small class="text-muted">
-                                    @if (filled($monitoring->capaian))
-                                        Terakhir diubah
-                                        {{ $monitoring->last_updated_at->locale('id')->translatedFormat('d M Y') }} oleh
-                                        {{ $monitoring->lastUpdatedBy->nama }}
-                                    @endif
-                                </small>
+                                <small class="text-muted" id="detailTerakhirDiubah"></small>
                                 <button type="button" class="btn btn-light" data-bs-dismiss="modal">Tutup</button>
                             </div>
                         </div>
@@ -318,10 +312,10 @@
 
             modalDetailMonitoring.addEventListener('show.bs.modal', async function(event) {
                 const urlDetailMonitoring = event.relatedTarget.dataset.url;
-
                 kontenDetailMonitoring.classList.add('d-none');
                 pesanMemuatDetail.classList.remove('d-none');
                 pesanMemuatDetail.textContent = 'Memuat data...';
+                document.getElementById('detailTerakhirDiubah').textContent = '';
 
                 try {
                     const response = await fetch(urlDetailMonitoring, {
@@ -349,7 +343,8 @@
                     isiDaftarPoin('detailIdentifikasi', detailMonitoring.identifikasi);
                     isiDaftarPoin('detailKeterangan', detailMonitoring.keterangan);
                     isiDaftarFile(detailMonitoring.daftar_file);
-
+                    document.getElementById('detailTerakhirDiubah').textContent =
+                        detailMonitoring.terakhir_diubah || '';
                     pesanMemuatDetail.classList.add('d-none');
                     kontenDetailMonitoring.classList.remove('d-none');
                 } catch (error) {
