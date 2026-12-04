@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\IndikatorKegiatan;
 use App\Models\Kegiatan;
+use App\Models\Monitoring;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 use Illuminate\Support\Arr;
@@ -146,7 +147,16 @@ class IndikatorKegiatanController extends Controller
                 ->with('error_hapus', 'Indikator kegiatan tidak dapat dihapus karena masih memiliki turunan.');
         }
 
+        $barisMonitoringAsmen = Monitoring::where('id_indikator_kegiatan', $indikatorKegiatan->id_indikator_kegiatan)->get();
+
+        if ($barisMonitoringAsmen->contains(fn(Monitoring $barisMonitoring) => $barisMonitoring->sudahTerisi())) {
+            return redirect()
+                ->route('kegiatan.index')
+                ->with('error_hapus', 'Indikator kegiatan tidak dapat dihapus karena monitoring sudah mulai diisi.');
+        }
+
         DB::transaction(function () use ($indikatorKegiatan) {
+            Monitoring::where('id_indikator_kegiatan', $indikatorKegiatan->id_indikator_kegiatan)->delete();
             $indikatorKegiatan->picStaff()->delete();
             $indikatorKegiatan->delete();
         });

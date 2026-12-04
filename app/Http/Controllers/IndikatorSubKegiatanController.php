@@ -5,7 +5,6 @@ namespace App\Http\Controllers;
 use App\Models\IndikatorSubKegiatan;
 use App\Models\SubKegiatan;
 use App\Models\Monitoring;
-use App\Services\PenyelarasMonitoring;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -39,7 +38,7 @@ class IndikatorSubKegiatanController extends Controller
         );
     }
 
-    public function store(Request $request, PenyelarasMonitoring $penyelarasMonitoring)
+    public function store(Request $request)
     {
         $validated = $request->validate([
             'id_sub_kegiatan' => [
@@ -60,16 +59,8 @@ class IndikatorSubKegiatanController extends Controller
             ],
         ]);
 
-        DB::transaction(function () use ($validated, $penyelarasMonitoring) {
-            $indikatorSubKegiatan = IndikatorSubKegiatan::create($validated);
 
-            // Membuat baris monitoring sesuai periode_pengukuran indikator program
-            // (bulanan = 12 baris, triwulan = 4, semester = 2, tahunan = 1).
-            $penyelarasMonitoring->selaraskan(
-                $indikatorSubKegiatan,
-                auth()->user()->id_user
-            );
-        });
+        IndikatorSubKegiatan::create($validated);
 
         return redirect()
             ->route('sub-kegiatan.index')
@@ -129,7 +120,6 @@ class IndikatorSubKegiatanController extends Controller
             ],
         ]);
 
-        // Sub kegiatan tidak bisa dipindah lewat form ini, jadi baris monitoring tidak perlu diselaraskan ulang.
         $indikatorSubKegiatan->update($validated);
 
         return redirect()
@@ -142,7 +132,6 @@ class IndikatorSubKegiatanController extends Controller
 
     public function destroy(IndikatorSubKegiatan $indikatorSubKegiatan)
     {
-        // Memakai sudahTerisi() agar isian dan file pelaporan ikut terhitung, bukan hanya status.
         $sudahDiisi = Monitoring::where(
             'id_indikator_sub_kegiatan',
             $indikatorSubKegiatan->id_indikator_sub_kegiatan

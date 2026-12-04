@@ -45,6 +45,16 @@ class IndikatorKegiatan extends Model
         );
     }
 
+    public function ambilIndikatorProgram(): IndikatorProgram
+    {
+        return $this->kegiatan->indikatorProgram;
+    }
+
+    public function ambilIdTahun()
+    {
+        return $this->ambilIndikatorProgram()->ambilIdTahun();
+    }
+
     public function scopeYangDitugaskanKe($queryIndikatorKegiatan, int $idPengguna)
     {
         return $queryIndikatorKegiatan->whereHas('picStaff', function ($queryPicStaff) use ($idPengguna) {
@@ -63,7 +73,7 @@ class IndikatorKegiatan extends Model
         return match ($pengguna->role) {
             'staff' => $queryIndikatorKegiatan->yangDitugaskanKe($pengguna->id_user),
             'asmen' => $queryIndikatorKegiatan->yangDitugaskanKeUnit($pengguna->id_unit),
-            default => $queryIndikatorKegiatan, // manager melihat semua
+            default => $queryIndikatorKegiatan, 
         };
     }
 }

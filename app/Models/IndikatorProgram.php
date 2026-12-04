@@ -47,6 +47,23 @@ class IndikatorProgram extends Model
         );
     }
 
+    public function ambilIndikatorProgram(): self
+    {
+        return $this;
+    }
+
+
+    public function ambilIdTahun()
+    {
+        return $this->program
+            ->indikatorInisiatif
+            ->sasaranInisiatif
+            ->indikatorKpi
+            ->sasaranStrategis
+            ->tahun
+            ->id_tahun;
+    }
+
     public function scopeYangDitugaskanKeUnit($queryIndikatorProgram, int $idUnit)
     {
         return $queryIndikatorProgram->whereIn(

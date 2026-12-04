@@ -3,12 +3,12 @@
 namespace App\Http\Controllers;
 
 use App\Models\FilePelaporan;
-use App\Models\IndikatorSubKegiatan;
 use App\Models\Monitoring;
 use App\Models\Periode;
 use App\Models\Tahun;
-use App\Models\User;
 use App\Models\Unit;
+use App\Models\User;
+use App\Services\PenyelarasMonitoring;
 use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
@@ -18,15 +18,25 @@ use Illuminate\Support\Facades\Storage;
 
 class MonitoringController extends Controller
 {
-    private const RELASI_KE_PIC_STAFF = 'subKegiatan.indikatorKegiatan.picStaff';
     private const RELASI_KE_PIC_UNIT = 'subKegiatan.indikatorKegiatan.kegiatan.indikatorProgram.picUnit';
     private const DAFTAR_STATUS = ['notstarted', 'onprogress', 'done'];
+    private const DAFTAR_ISIAN = ['sudah', 'belum'];
     private const NILAI_SEMUA_PERIODE = 'semua';
     private const URUTAN_JENIS_PERIODE_SQL = "FIELD(periode.jenis_periode, 'bulanan', 'triwulan', 'semester', 'tahunan')";
+    private const LABEL_LEVEL = [
+        Monitoring::LEVEL_MANAGER => 'Manager',
+        Monitoring::LEVEL_ASMEN => 'Asmen',
+        Monitoring::LEVEL_STAFF => 'Staff',
+    ];
 
-    public function index(Request $request)
+    public function index(Request $request, PenyelarasMonitoring $penyelarasMonitoring)
     {
         $pengguna = $request->user();
+
+        $daftarLevelTersedia = $this->tentukanLevelTersedia($pengguna);
+        $levelAktif = $this->tentukanLevelAktif($request, $pengguna, $daftarLevelTersedia);
+
+        $dapatMengisi = $pengguna->role === $levelAktif;
 
         $daftarTahun = Tahun::where('tahun', '<=', now()->year)
             ->orderByDesc('tahun')
@@ -53,58 +63,92 @@ class MonitoringController extends Controller
 
         abort_if(! $semuaPeriode && ! $periodeDipilih, 404, 'Periode belum tersedia untuk tahun ini.');
 
-        $daftarIdPeriodeDipilih = $semuaPeriode
-            ? $daftarPeriode->pluck('id_periode')->all()
-            : [$periodeDipilih->id_periode];
+        $daftarPeriodeDitampilkan = $semuaPeriode ? $daftarPeriode : collect([$periodeDipilih]);
+        $daftarIdPeriodeDipilih = $daftarPeriodeDitampilkan->pluck('id_periode')->all();
 
-        $statusDipilih = in_array($request->input('status'), self::DAFTAR_STATUS, true)
+
+        foreach ($this->ambilDaftarPemilik($pengguna, $levelAktif) as $pemilik) {
+            $penyelarasMonitoring->sediakanBaris($pemilik, $levelAktif, $daftarPeriodeDitampilkan);
+        }
+
+        $statusDipilih = $levelAktif === Monitoring::LEVEL_STAFF
+            && in_array($request->input('status'), self::DAFTAR_STATUS, true)
             ? $request->input('status')
             : null;
 
-        $queryMonitoring = Monitoring::whereIn('monitoring.id_periode', $daftarIdPeriodeDipilih)
-            ->whereHas('indikatorSubKegiatan', function (Builder $queryIndikator) use ($pengguna) {
-                $this->batasiSesuaiPeran($queryIndikator, $pengguna);
-            });
+        $isianDipilih = $levelAktif !== Monitoring::LEVEL_STAFF
+            && in_array($request->input('isian'), self::DAFTAR_ISIAN, true)
+            ? $request->input('isian')
+            : null;
 
-        $jumlahPerStatus = (clone $queryMonitoring)
-            ->selectRaw('monitoring.status, COUNT(*) as jumlah')
-            ->groupBy('monitoring.status')
-            ->pluck('jumlah', 'status');
+        $queryMonitoring = $this->bangunQueryMonitoring($pengguna, $levelAktif)
+            ->whereIn('monitoring.id_periode', $daftarIdPeriodeDipilih);
 
-        $ringkasanStatus = [
-            'notstarted' => $jumlahPerStatus['notstarted'] ?? 0,
-            'onprogress' => $jumlahPerStatus['onprogress'] ?? 0,
-            'done' => $jumlahPerStatus['done'] ?? 0,
-        ];
+        $ringkasanStatus = [];
+        $jumlahSudahDiisi = 0;
+        $jumlahBelumDiisi = 0;
+
+        if ($levelAktif === Monitoring::LEVEL_STAFF) {
+            $jumlahPerStatus = (clone $queryMonitoring)
+                ->selectRaw('monitoring.status, COUNT(*) as jumlah')
+                ->groupBy('monitoring.status')
+                ->pluck('jumlah', 'status');
+
+            $ringkasanStatus = [
+                'notstarted' => $jumlahPerStatus['notstarted'] ?? 0,
+                'onprogress' => $jumlahPerStatus['onprogress'] ?? 0,
+                'done' => $jumlahPerStatus['done'] ?? 0,
+            ];
+        } else {
+            $jumlahSeluruhnya = (clone $queryMonitoring)->count();
+            $jumlahSudahDiisi = $this->batasiCapaianTerisi(clone $queryMonitoring)->count();
+            $jumlahBelumDiisi = $jumlahSeluruhnya - $jumlahSudahDiisi;
+        }
 
         if ($statusDipilih !== null) {
             $queryMonitoring->where('monitoring.status', $statusDipilih);
         }
 
+        if ($isianDipilih === 'sudah') {
+            $this->batasiCapaianTerisi($queryMonitoring);
+        } elseif ($isianDipilih === 'belum') {
+            $queryMonitoring->where(function (Builder $queryCapaianKosong) {
+                $queryCapaianKosong->whereNull('monitoring.capaian')
+                    ->orWhere('monitoring.capaian', '');
+            });
+        }
+
         $daftarMonitoring = $queryMonitoring
             ->join('periode', 'periode.id_periode', '=', 'monitoring.id_periode')
             ->select('monitoring.*')
-            ->with([
-                'periode',
-                'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan',
-                'lastUpdatedBy',
-            ])
+            ->with(array_merge(
+                ['periode', 'lastUpdatedBy', 'pemilik'],
+                $this->tentukanRelasiDimuat($levelAktif)
+            ))
             ->orderByRaw(self::URUTAN_JENIS_PERIODE_SQL)
             ->orderBy('periode.urutan_periode')
             ->orderBy('monitoring.id_monitoring')
             ->paginate(10)
             ->withQueryString();
 
-        $dapatMengisi = $pengguna->role !== 'manager';
+        $labelLevel = self::LABEL_LEVEL;
+        $peranPengguna = $pengguna->role;
 
         return view('monitoring.index', compact(
+            'daftarLevelTersedia',
+            'levelAktif',
+            'labelLevel',
+            'peranPengguna',
             'daftarTahun',
             'tahunDipilih',
             'daftarPeriodePerJenis',
             'semuaPeriode',
             'periodeDipilih',
             'statusDipilih',
+            'isianDipilih',
             'ringkasanStatus',
+            'jumlahSudahDiisi',
+            'jumlahBelumDiisi',
             'daftarMonitoring',
             'dapatMengisi',
         ));
@@ -114,24 +158,27 @@ class MonitoringController extends Controller
     {
         $this->pastikanDapatMengakses($request->user(), $monitoring);
 
-        $monitoring->load([
-            'files',
-            'lastUpdatedBy',
-            'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan.indikatorProgram.program',
-        ]);
+        $monitoring->load(['files', 'lastUpdatedBy', 'pemilik']);
 
-        $indikatorSubKegiatan = $monitoring->indikatorSubKegiatan;
-        $subKegiatan = $indikatorSubKegiatan->subKegiatan;
-        $indikatorProgram = $subKegiatan->indikatorKegiatan->kegiatan->indikatorProgram;
+        $konteks = $this->ambilKonteksIndikator($monitoring);
+        $indikatorProgram = $konteks['indikatorProgram'];
+        $indikatorKegiatan = $konteks['indikatorKegiatan'];
+        $indikatorSubKegiatan = $konteks['indikatorSubKegiatan'];
 
         return response()->json([
+            'level' => $monitoring->level,
+            'pemilik' => $monitoring->pemilik->nama ?? '-',
             'program' => $indikatorProgram->program->nama_program,
             'indikator_program' => $indikatorProgram->nama_indikator_program,
             'target_manager' => $indikatorProgram->target_manager,
             'aspek' => ucfirst((string) $indikatorProgram->aspek),
-            'judul_sub_kegiatan' => $subKegiatan->judul_sub_kegiatan,
-            'isi_sub_kegiatan' => $subKegiatan->isi_sub_kegiatan,
-            'indikator_sub_kegiatan' => $indikatorSubKegiatan->nama_indikator_sub_kegiatan,
+            'nama_kegiatan' => $indikatorKegiatan?->kegiatan->nama_kegiatan,
+            'indikator_kegiatan' => $indikatorKegiatan?->nama_indikator_kegiatan,
+            'target_asmen' => $indikatorKegiatan?->target_asmen,
+            'judul_sub_kegiatan' => $indikatorSubKegiatan?->subKegiatan->judul_sub_kegiatan,
+            'isi_sub_kegiatan' => $indikatorSubKegiatan?->subKegiatan->isi_sub_kegiatan,
+            'indikator_sub_kegiatan' => $indikatorSubKegiatan?->nama_indikator_sub_kegiatan,
+            'target_staff' => $indikatorSubKegiatan?->target_staff,
             'upaya' => $monitoring->upaya,
             'capaian' => $monitoring->capaian,
             'identifikasi' => $monitoring->identifikasi,
@@ -161,11 +208,30 @@ class MonitoringController extends Controller
 
         $this->pastikanDapatMengisi($pengguna, $monitoring);
 
+        if ($monitoring->level === Monitoring::LEVEL_STAFF) {
+            $this->simpanMonitoringStaff($request, $monitoring, $pengguna);
+        } else {
+            $this->simpanCapaianManagerAtauAsmen($request, $monitoring, $pengguna);
+        }
+
+        $periode = $monitoring->periode;
+
+        return redirect()
+            ->route('monitoring.index', [
+                'level' => $monitoring->level,
+                'id_tahun' => $periode->id_tahun,
+                'id_periode' => $periode->id_periode,
+            ])
+            ->with('success', 'Monitoring berhasil disimpan.');
+    }
+
+    private function simpanMonitoringStaff(Request $request, Monitoring $monitoring, User $pengguna): void
+    {
         $dataTervalidasi = $request->validate([
-            'upaya' => ['required', 'string', 'max:255'],
-            'capaian' => ['required', 'string', 'max:255'],
-            'keterangan' => ['nullable', 'string', 'max:255'],
-            'identifikasi' => ['nullable', 'string', 'max:255'],
+            'upaya' => ['required', 'string', 'max:16000'],
+            'capaian' => ['required', 'string', 'max:16000'],
+            'keterangan' => ['nullable', 'string', 'max:16000'],
+            'identifikasi' => ['nullable', 'string', 'max:16000'],
             'status' => ['required', 'in:notstarted,onprogress,done'],
             'file_pelaporan' => ['nullable', 'array'],
             'file_pelaporan.*' => ['file', 'max:10240', 'mimes:pdf,doc,docx,xls,xlsx,jpg,jpeg,png'],
@@ -196,15 +262,57 @@ class MonitoringController extends Controller
                 ]);
             }
         });
+    }
 
-        $periode = $monitoring->periode;
+    private function simpanCapaianManagerAtauAsmen(Request $request, Monitoring $monitoring, User $pengguna): void
+    {
+        $dataTervalidasi = $request->validate([
+            'capaian' => ['required', 'string', 'max:16000'],
+        ]);
 
-        return redirect()
-            ->route('monitoring.index', [
-                'id_tahun' => $periode->id_tahun,
-                'id_periode' => $periode->id_periode,
-            ])
-            ->with('success', 'Monitoring berhasil disimpan.');
+        $monitoring->update([
+            'capaian' => $dataTervalidasi['capaian'],
+            'last_updated_by' => $pengguna->id_user,
+            'last_updated_at' => now(),
+        ]);
+    }
+
+
+    private function tentukanLevelTersedia(User $pengguna): array
+    {
+        return match ($pengguna->role) {
+            'staff' => [Monitoring::LEVEL_STAFF],
+            'asmen' => [Monitoring::LEVEL_ASMEN, Monitoring::LEVEL_STAFF],
+            default => [Monitoring::LEVEL_MANAGER, Monitoring::LEVEL_ASMEN, Monitoring::LEVEL_STAFF],
+        };
+    }
+
+    private function tentukanLevelAktif(Request $request, User $pengguna, array $daftarLevelTersedia): string
+    {
+        $levelDariRequest = $request->input('level');
+
+        if (in_array($levelDariRequest, $daftarLevelTersedia, true)) {
+            return $levelDariRequest;
+        }
+
+        return in_array($pengguna->role, $daftarLevelTersedia, true)
+            ? $pengguna->role
+            : $daftarLevelTersedia[0];
+    }
+
+    private function ambilDaftarPemilik(User $pengguna, string $level): Collection
+    {
+        if ($pengguna->role === $level) {
+            return collect([$pengguna]);
+        }
+
+        $queryPemilik = User::where('role', $level);
+
+        if ($pengguna->role === 'asmen') {
+            $queryPemilik->where('id_unit', $pengguna->id_unit);
+        }
+
+        return $queryPemilik->get();
     }
 
     private function tentukanPeriodeDipilih(Request $request, Tahun $tahunDipilih, Collection $daftarPeriode): ?Periode
@@ -232,69 +340,145 @@ class MonitoringController extends Controller
             ?? $daftarPeriode->first();
     }
 
-    /**
-     * Staff: indikator yang di-assign kepadanya. Asmen: indikator pada unitnya. Manager: semua.
-     */
-    private function batasiSesuaiPeran(Builder $queryIndikator, User $pengguna): Builder
+
+    private function bangunQueryMonitoring(User $pengguna, string $level): Builder
     {
-        if ($pengguna->role === 'staff') {
-            $queryIndikator->whereHas(self::RELASI_KE_PIC_STAFF, function (Builder $queryPicStaff) use ($pengguna) {
-                $queryPicStaff->where('id_user', $pengguna->id_user);
-            });
+        abort_unless(in_array($level, $this->tentukanLevelTersedia($pengguna), true), 403);
+
+        $queryMonitoring = Monitoring::where('monitoring.level', $level)
+            ->denganAssignMasihBerlaku();
+
+        if ($pengguna->role === $level) {
+            $queryMonitoring->where('monitoring.id_user', $pengguna->id_user);
         } elseif ($pengguna->role === 'asmen') {
-            $queryIndikator->whereHas(self::RELASI_KE_PIC_UNIT, function (Builder $queryPicUnit) use ($pengguna) {
-                $queryPicUnit->where('id_unit', $pengguna->id_unit);
+            $queryMonitoring->whereHas('indikatorSubKegiatan', function (Builder $queryIndikatorSubKegiatan) use ($pengguna) {
+                $this->batasiKeUnitPengguna($queryIndikatorSubKegiatan, $pengguna);
             });
         }
 
-        return $queryIndikator;
+        return $queryMonitoring;
+    }
+
+    private function batasiKeUnitPengguna(Builder $queryIndikatorSubKegiatan, User $pengguna): Builder
+    {
+        return $queryIndikatorSubKegiatan->whereHas(
+            self::RELASI_KE_PIC_UNIT,
+            fn(Builder $queryPicUnit) => $queryPicUnit->where('id_unit', $pengguna->id_unit)
+        );
+    }
+
+    private function batasiCapaianTerisi(Builder $queryMonitoring): Builder
+    {
+        return $queryMonitoring
+            ->whereNotNull('monitoring.capaian')
+            ->where('monitoring.capaian', '!=', '');
+    }
+
+    private function tentukanRelasiDimuat(string $level): array
+    {
+        return match ($level) {
+            Monitoring::LEVEL_MANAGER => ['indikatorProgram.program'],
+            Monitoring::LEVEL_ASMEN => ['indikatorKegiatan.kegiatan'],
+            default => ['indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan'],
+        };
+    }
+
+
+    private function ambilKonteksIndikator(Monitoring $monitoring): array
+    {
+        $indikatorKegiatan = null;
+        $indikatorSubKegiatan = null;
+
+        if ($monitoring->level === Monitoring::LEVEL_STAFF) {
+            $monitoring->load('indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan.indikatorProgram.program');
+
+            $indikatorSubKegiatan = $monitoring->indikatorSubKegiatan;
+            $indikatorKegiatan = $indikatorSubKegiatan->subKegiatan->indikatorKegiatan;
+            $indikatorProgram = $indikatorKegiatan->kegiatan->indikatorProgram;
+        } elseif ($monitoring->level === Monitoring::LEVEL_ASMEN) {
+            $monitoring->load('indikatorKegiatan.kegiatan.indikatorProgram.program');
+
+            $indikatorKegiatan = $monitoring->indikatorKegiatan;
+            $indikatorProgram = $indikatorKegiatan->kegiatan->indikatorProgram;
+        } else {
+            $monitoring->load('indikatorProgram.program');
+
+            $indikatorProgram = $monitoring->indikatorProgram;
+        }
+
+        return compact('indikatorProgram', 'indikatorKegiatan', 'indikatorSubKegiatan');
     }
 
     private function pastikanDapatMengakses(User $pengguna, Monitoring $monitoring): void
     {
-        $dapatMengakses = $this->batasiSesuaiPeran(IndikatorSubKegiatan::query(), $pengguna)
-            ->where('id_indikator_sub_kegiatan', $monitoring->id_indikator_sub_kegiatan)
+        $dapatMengakses = $this->bangunQueryMonitoring($pengguna, $monitoring->level)
+            ->where('monitoring.id_monitoring', $monitoring->id_monitoring)
             ->exists();
 
         abort_unless($dapatMengakses, 403);
     }
 
+
     private function pastikanDapatMengisi(User $pengguna, Monitoring $monitoring): void
     {
-        abort_if($pengguna->role === 'manager', 403);
+        abort_unless((int) $monitoring->id_user === (int) $pengguna->id_user, 403);
 
         $this->pastikanDapatMengakses($pengguna, $monitoring);
     }
 
     private function siapkanDataForm(Monitoring $monitoring): array
     {
-        $monitoring->load([
-            'files',
-            'lastUpdatedBy',
-            'periode',
-            'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan',
-            'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.picStaff',
-            'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan.indikatorProgram.picUnit',
-        ]);
+        $monitoring->load(['files', 'lastUpdatedBy', 'periode']);
+
+        $konteks = $this->ambilKonteksIndikator($monitoring);
+        $indikatorProgram = $konteks['indikatorProgram'];
+        $indikatorKegiatan = $konteks['indikatorKegiatan'];
+        $indikatorSubKegiatan = $konteks['indikatorSubKegiatan'];
 
         $periode = $monitoring->periode;
+        $tahunPeriode = Tahun::findOrFail($periode->id_tahun);
 
-        $indikatorKegiatan = $monitoring->indikatorSubKegiatan->subKegiatan->indikatorKegiatan;
-        $indikatorProgram = $indikatorKegiatan->kegiatan->indikatorProgram;
-
-        $daftarNamaPicStaff = User::whereIn('id_user', $indikatorKegiatan->picStaff->pluck('id_user'))
-            ->pluck('nama');
+        $namaPeriode = $periode->nama_periode . ' · ' . $tahunPeriode->tahun;
 
         $daftarNamaPicUnit = Unit::whereIn('id_unit', $indikatorProgram->picUnit->pluck('id_unit'))
             ->pluck('nama_unit');
+        $teksUnit = $daftarNamaPicUnit->isNotEmpty() ? $daftarNamaPicUnit->implode(', ') : '-';
+
+        if ($monitoring->level === Monitoring::LEVEL_STAFF) {
+            $daftarNamaPicStaff = User::whereIn('id_user', $indikatorKegiatan->picStaff->pluck('id_user'))
+                ->pluck('nama');
+
+            $daftarInformasiIndikator = [
+                ['label' => 'Sub Kegiatan', 'nilai' => $indikatorSubKegiatan->subKegiatan->judul_sub_kegiatan, 'kelas' => 'col-md-4'],
+                ['label' => 'Indikator Sub Kegiatan', 'nilai' => $indikatorSubKegiatan->nama_indikator_sub_kegiatan, 'kelas' => 'col-md-4'],
+                ['label' => 'Periode', 'nilai' => $namaPeriode, 'kelas' => 'col-md-2'],
+                ['label' => 'Target', 'nilai' => $indikatorSubKegiatan->target_staff ?? '-', 'kelas' => 'col-md-2'],
+                ['label' => 'Unit', 'nilai' => $teksUnit, 'kelas' => 'col-md-6 mt-3'],
+                ['label' => 'PIC', 'nilai' => $daftarNamaPicStaff->isNotEmpty() ? $daftarNamaPicStaff->implode(', ') : '-', 'kelas' => 'col-md-6 mt-3'],
+            ];
+        } elseif ($monitoring->level === Monitoring::LEVEL_ASMEN) {
+            $daftarInformasiIndikator = [
+                ['label' => 'Kegiatan', 'nilai' => $indikatorKegiatan->kegiatan->nama_kegiatan, 'kelas' => 'col-md-4'],
+                ['label' => 'Indikator Kegiatan', 'nilai' => $indikatorKegiatan->nama_indikator_kegiatan, 'kelas' => 'col-md-4'],
+                ['label' => 'Periode', 'nilai' => $namaPeriode, 'kelas' => 'col-md-2'],
+                ['label' => 'Target', 'nilai' => $indikatorKegiatan->target_asmen ?? '-', 'kelas' => 'col-md-2'],
+                ['label' => 'Unit', 'nilai' => $teksUnit, 'kelas' => 'col-md-12 mt-3'],
+            ];
+        } else {
+            $daftarInformasiIndikator = [
+                ['label' => 'Program', 'nilai' => $indikatorProgram->program->nama_program, 'kelas' => 'col-md-4'],
+                ['label' => 'Indikator Program', 'nilai' => $indikatorProgram->nama_indikator_program, 'kelas' => 'col-md-4'],
+                ['label' => 'Periode', 'nilai' => $namaPeriode, 'kelas' => 'col-md-2'],
+                ['label' => 'Target', 'nilai' => $indikatorProgram->target_manager ?? '-', 'kelas' => 'col-md-2'],
+                ['label' => 'Aspek', 'nilai' => ucfirst((string) $indikatorProgram->aspek), 'kelas' => 'col-md-6 mt-3'],
+                ['label' => 'Unit', 'nilai' => $teksUnit, 'kelas' => 'col-md-6 mt-3'],
+            ];
+        }
 
         return [
             'monitoring' => $monitoring,
-            'indikatorSubKegiatan' => $monitoring->indikatorSubKegiatan,
             'periode' => $periode,
-            'tahunPeriode' => Tahun::findOrFail($periode->id_tahun),
-            'daftarNamaPicStaff' => $daftarNamaPicStaff,
-            'daftarNamaPicUnit' => $daftarNamaPicUnit,
+            'daftarInformasiIndikator' => $daftarInformasiIndikator,
         ];
     }
 

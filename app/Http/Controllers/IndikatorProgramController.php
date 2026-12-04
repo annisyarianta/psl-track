@@ -3,11 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\IndikatorProgram;
-use App\Models\IndikatorSubKegiatan;
 use App\Models\Monitoring;
 use App\Models\Program;
 use App\Services\PenyelarasMonitoring;
-use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
@@ -155,10 +153,9 @@ class IndikatorProgramController extends Controller
 
         $periodePengukuranBerubah = $indikatorProgram->periode_pengukuran !== $dataTervalidasi['periode_pengukuran'];
 
-        // Periode pengukuran hanya boleh diubah jika belum ada monitoring yang terisi,
-        // karena baris monitoring dibuat per periode (bulanan/triwulan/semester/tahunan).
+
         if ($periodePengukuranBerubah) {
-            $jumlahMonitoringTerisi = $this->hitungMonitoringTerisi($indikatorProgram);
+            $jumlahMonitoringTerisi = $penyelarasMonitoring->hitungBarisTerisiDiBawah($indikatorProgram);
 
             if ($jumlahMonitoringTerisi > 0) {
                 return back()
@@ -174,7 +171,7 @@ class IndikatorProgramController extends Controller
             $this->sinkronkanPicUnit($indikatorProgram, $dataTervalidasi['id_unit'] ?? []);
 
             if ($periodePengukuranBerubah) {
-                $this->selaraskanMonitoring($indikatorProgram, $penyelarasMonitoring);
+                $penyelarasMonitoring->hapusBarisBelumTerisiDiBawah($indikatorProgram);
             }
         });
 
@@ -191,7 +188,16 @@ class IndikatorProgramController extends Controller
                 ->with('error_hapus', 'Indikator program tidak dapat dihapus karena masih memiliki turunan.');
         }
 
+        $barisMonitoringManager = Monitoring::where('id_indikator_program', $indikatorProgram->id_indikator_program)->get();
+
+        if ($barisMonitoringManager->contains(fn(Monitoring $barisMonitoring) => $barisMonitoring->sudahTerisi())) {
+            return redirect()
+                ->route('program.index')
+                ->with('error_hapus', 'Indikator program tidak dapat dihapus karena monitoring sudah mulai diisi.');
+        }
+
         DB::transaction(function () use ($indikatorProgram) {
+            Monitoring::where('id_indikator_program', $indikatorProgram->id_indikator_program)->delete();
             $indikatorProgram->picUnit()->delete();
             $indikatorProgram->delete();
         });
@@ -219,43 +225,5 @@ class IndikatorProgramController extends Controller
                 'assigned_at' => now(),
             ]);
         }
-    }
-
-    /**
-     * Jumlah baris monitoring yang sudah terisi pada seluruh indikator sub kegiatan
-     * di bawah indikator program ini.
-     */
-    private function hitungMonitoringTerisi(IndikatorProgram $indikatorProgram): int
-    {
-        return Monitoring::whereHas(
-            'indikatorSubKegiatan.subKegiatan.indikatorKegiatan.kegiatan',
-            function (Builder $queryKegiatan) use ($indikatorProgram) {
-                $queryKegiatan->where('id_indikator_program', $indikatorProgram->id_indikator_program);
-            }
-        )
-            ->get()
-            ->filter(fn(Monitoring $barisMonitoring) => $barisMonitoring->sudahTerisi())
-            ->count();
-    }
-
-    /**
-     * Membuat ulang baris monitoring semua indikator sub kegiatan di bawah indikator program ini
-     * agar sesuai dengan periode_pengukuran yang baru.
-     */
-    private function selaraskanMonitoring(
-        IndikatorProgram $indikatorProgram,
-        PenyelarasMonitoring $penyelarasMonitoring
-    ): void {
-        IndikatorSubKegiatan::whereHas(
-            'subKegiatan.indikatorKegiatan.kegiatan',
-            function (Builder $queryKegiatan) use ($indikatorProgram) {
-                $queryKegiatan->where('id_indikator_program', $indikatorProgram->id_indikator_program);
-            }
-        )
-            ->get()
-            ->each(fn(IndikatorSubKegiatan $indikatorSubKegiatan) => $penyelarasMonitoring->selaraskan(
-                $indikatorSubKegiatan,
-                auth()->user()->id_user
-            ));
     }
 }
